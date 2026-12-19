@@ -1,268 +1,492 @@
+"""Fastest maze shortest-path solver (Python 3.13, standard library only).
+
+Dispatch per maze, chosen by cheap shape probes:
+  * low wall share -> a monotone-path test with row bitsets (big-int
+    doubling closure) first: it is far cheaper than the segment graph
+    on sparse-random / pillar / open grids, and a monotone path has
+    Manhattan length, hence optimal.  Only when it fails (a wall line,
+    staircase or diagonal splitting the grid) does the segment graph
+    run as fallback;
+  * very long horizontal open runs at higher wall share (serpentines)
+    -> segment-graph Dijkstra, where a node is a maximal open run in
+    one row and an entry state is (segment, entry column) with Pareto
+    pruning of dominated entries;
+  * otherwise -> bidirectional level BFS on a padded mutable byte grid
+    (visited cells are repainted in place), switching to a plain
+    single-direction BFS when the frontier stays tiny beyond the
+    Manhattan distance (long corridors / perfect mazes).
+"""
 import os
 
-# Translate tables, built once at import (256 iterations, negligible).
-# _BITS: open cell -> '1', wall/newline -> '0', for int(..., 2) bitset BFS.
-# _WALL: open cell -> 0, wall/newline -> 1, for bytearray visited grids.
-_BITS = bytes(49 if c in b".SE" else 48 for c in range(256))
-_WALL = bytes(0 if c in b".SE" else 1 for c in range(256))
+# bytes.translate table: open cells ('.', 'S', 'E') -> '1', everything -> '0'
+_t = bytearray(b"0" * 256)
+_t[46] = _t[83] = _t[69] = 49
+_BIN = bytes(_t)
+# BFS grid table: open cells -> 0, everything else (walls, the newline
+# separator column) -> 1; marks are 2 (from S) and 3 (from E), so the
+# inner loop tests `if not grid[q]` for an unreached open cell.
+_t = bytearray(b"\x01" * 256)
+_t[46] = _t[83] = _t[69] = 0
+_OPEN0 = bytes(_t)
+# repaint tables for switching bidirectional marks to a single-direction
+# grid: own side becomes wall (1), other side open again (0)
+_t = bytearray(range(256))
+_t[2] = 1
+_t[3] = 0
+_SW_A = bytes(_t)
+_t = bytearray(range(256))
+_t[3] = 1
+_t[2] = 0
+_SW_B = bytes(_t)
+_RUN = None
 
 
-def bitset_bfs(block, layer_cap=0):
-    """Breadth-first search with the frontier as one big integer.
+def _monotone(data, a, W, sr, sc, er, ec):
+    """Manhattan distance if a monotone S->E path exists, else None.
 
-    The maze bytes (newlines included) become a 0/1 string, then an int
-    whose bits are the cells; the newline bits are walls, so horizontal
-    shifts cannot wrap between rows.  One dilation step is four shifts
-    and an AND against the still-unvisited open cells, all in C.
-    Returns the distance, -1 if unreachable, or None if layer_cap > 0
-    layers pass without reaching the exit (caller falls back).
+    Only moves that shrink the Manhattan distance are allowed, so any
+    path found is optimal.  Reachable cells of the current row are a
+    bitset; horizontal propagation inside the row is a doubling closure
+    with masks that require every intermediate cell to be open.
     """
-    n = len(block)
-    nl = block.find(10)
-    w = nl + 1 if nl >= 0 else n + 1
-    if nl > 0:
-        rows = (n + 1) // w
-        if nl > rows * 2 and n > 20000:
-            # Very wide grid: shifting by the row stride dominates.
-            # Transposing (C-speed zip) makes the stride small.
-            block = b"\n".join(bytes(col) for col in zip(*block.split(b"\n")))
-            n = len(block)
-            w = block.find(10) + 1
-    s = block.find(83)
-    e = block.find(69)
-    avail = int(block.translate(_BITS), 2)
-    frontier = 1 << (n - 1 - s)
-    target = 1 << (n - 1 - e)
-    avail ^= frontier
-    dist = 0
-    while frontier:
-        dist += 1
-        frontier = (
-            (frontier << 1) | (frontier >> 1) | (frontier << w) | (frontier >> w)
-        ) & avail
-        if frontier & target:
-            return dist
-        if layer_cap and dist >= layer_cap:
+    if sr == er:
+        lo, hi = (sc, ec) if sc < ec else (ec, sc)
+        seg = data[a + sr * W + lo:a + sr * W + hi + 1]
+        return hi - lo if 35 not in seg else None
+    if sc == ec:
+        lo, hi = (sr, er) if sr < er else (er, sr)
+        col = data[a + lo * W + sc:a + hi * W + sc + 1:W]
+        return hi - lo if 35 not in col else None
+    dr = 1 if er > sr else -1
+    dc = 1 if ec > sc else -1
+    lo, hi = (sc, ec) if sc < ec else (ec, sc)
+    width = hi - lo + 1
+    # int(binary string): first column is the most significant bit, so
+    # moving right (dc=+1) shifts bits right, moving left shifts left.
+    start_bit = 1 << (width - 1 - (sc - lo))
+    end_bit = 1 << (width - 1 - (ec - lo))
+    full = (1 << width) - 1
+    reach = 0
+    r = sr
+    tbl = _BIN
+    # Row-bitset cache: pillar lattices and other periodic patterns
+    # repeat a handful of rows; cap it so unique-row mazes (sparse
+    # random walls) stop paying hash/insert costs after 64 rows.
+    cache = {}
+    while True:
+        pos = a + r * W + lo
+        if reach == full and data.find(b"#", pos, pos + width) < 0:
+            # Whole row reachable and wall-free: reach stays full
+            # without converting the row (open grids after row one).
+            x = full
+        else:
+            row = data[pos:pos + width]
+            if cache is not None:
+                open_bits = cache.get(row)
+                if open_bits is None:
+                    open_bits = int(row.translate(tbl), 2)
+                    cache[row] = open_bits
+                    if len(cache) > 64:
+                        cache = None
+            else:
+                open_bits = int(row.translate(tbl), 2)
+            x = reach & open_bits
+            if r == sr:
+                x |= start_bit
+            m = open_bits
+            step = 1
+            # Doubling closure, but stop as soon as a step adds
+            # nothing: dense reach fills its runs in 1-2 steps, so
+            # the full log(width) ladder is rarely needed.
+            if dc == 1:
+                while step < width:
+                    y = x | ((x >> step) & m)
+                    if y == x:
+                        break
+                    x = y
+                    if step * 2 < width:
+                        m &= m >> step
+                    step *= 2
+            else:
+                while step < width:
+                    y = x | ((x << step) & m)
+                    if y == x:
+                        break
+                    x = y
+                    if step * 2 < width:
+                        m &= m << step
+                    step *= 2
+        reach = x
+        if r == er:
+            if reach & end_bit:
+                return abs(er - sr) + abs(ec - sc)
             return None
-        avail ^= frontier
+        if not reach:
+            return None
+        r += dr
+
+
+def _shape_estimate(data, a, R, C, W):
+    """(estimated horizontal open runs, sampled wall cells, sampled cells).
+
+    Samples three windows of consecutive rows (consecutive, so periodic
+    patterns such as pillar lattices or serpentines are not aliased).
+    Counting walls over the whole maze would cost milliseconds; the
+    sampled share is plenty for a dispatch threshold.
+    """
+    if R <= 48:
+        rows = range(R)
+        sampled = R
+    else:
+        rows = []
+        for base in (R // 4, R // 2, 3 * R // 4):
+            rows.extend(range(base, min(R, base + 8)))
+        sampled = len(rows)
+    runs = 0
+    walls = 0
+    for r in rows:
+        row = data[a + r * W:a + r * W + C]
+        # '#.' transitions plus a leading open cell estimate the run
+        # count; a run starting with S/E after a wall is missed, but
+        # there are at most two such cells in the whole maze.
+        runs += row.count(b"#.") + (row[0] != 35)
+        walls += row.count(b"#")
+    return runs * R // sampled, walls, sampled * C
+
+
+def _segment(data, a, b, R, C, W, sr, sc, er, ec, cap):
+    """Exact shortest path on the row-segment graph, or None if the
+    segment count exceeds cap (estimate was fooled; caller falls back).
+
+    A state is an entry into a segment at a column, with the distance to
+    that cell.  Crossing to an overlapping segment in a neighbouring row
+    is cheapest at the entry column clamped into the overlap, and that
+    entry dominates every other crossing point of the same overlap.
+    An entry (x, d) dominates (x', d') of the same segment when
+    d + |x - x'| <= d'; dominated entries are pruned, the rest are
+    settled in Dijkstra order.
+    """
+    global _RUN
+    import heapq
+    if _RUN is None:
+        import re
+        _RUN = re.compile(rb"[.SE]+")
+    block = data[a:b]
+    rows_seg = [[] for _ in range(R)]
+    seg_l = []
+    seg_r = []
+    s_seg = e_seg = -1
+    for m in _RUN.finditer(block):
+        st = m.start()
+        r, c = divmod(st, W)
+        rr = c + (m.end() - st) - 1
+        sid = len(seg_l)
+        if sid > cap:
+            return None
+        seg_l.append(c)
+        seg_r.append(rr)
+        rows_seg[r].append(sid)
+        if r == sr and c <= sc <= rr:
+            s_seg = sid
+        if r == er and c <= ec <= rr:
+            e_seg = sid
+    if s_seg == e_seg:
+        return abs(ec - sc)
+    n = len(seg_l)
+    adj = [[] for _ in range(n)]
+    for r in range(R - 1):
+        upper = rows_seg[r]
+        lower = rows_seg[r + 1]
+        i = j = 0
+        la, lb = len(upper), len(lower)
+        while i < la and j < lb:
+            u = upper[i]
+            v = lower[j]
+            l = seg_l[u] if seg_l[u] > seg_l[v] else seg_l[v]
+            rr = seg_r[u] if seg_r[u] < seg_r[v] else seg_r[v]
+            if l <= rr:
+                adj[u].append((v, l, rr))
+                adj[v].append((u, l, rr))
+            if seg_r[u] < seg_r[v]:
+                i += 1
+            else:
+                j += 1
+    settled = [[] for _ in range(n)]
+    heap = [(0, s_seg, sc)]
+    best = None
+    heappop = heapq.heappop
+    heappush = heapq.heappush
+    while heap:
+        if len(heap) > 120000:
+            return None
+        d, sid, x = heappop(heap)
+        if best is not None and d >= best:
+            break
+        dominated = False
+        for x2, d2 in settled[sid]:
+            if d2 + abs(x - x2) <= d:
+                dominated = True
+                break
+        if dominated:
+            continue
+        settled[sid].append((x, d))
+        if sid == e_seg:
+            cand = d + abs(ec - x)
+            if best is None or cand < best:
+                best = cand
+            continue
+        for nb, l, rr in adj[sid]:
+            cx = x if l <= x <= rr else (l if x < l else rr)
+            nd = d + abs(cx - x) + 1
+            if best is None or nd < best:
+                heappush(heap, (nd, nb, cx))
+    return best if best is not None else -1
+
+
+
+def _bidir(data, a, b, R, C, W, spos, epos, manh):
+    """Bidirectional level BFS on a padded mutable byte grid.
+
+    The grid keeps the file layout (stride C+1), translated in C so
+    open unreached cells are 0 and everything else (walls, the newline
+    separator column, the added top/bottom rows) is 1; neighbours are
+    p-1, p+1, p-W, p+W with no bounds checks and no wrap-around.
+    Cells reached from S are repainted 2, from E repainted 3.  The
+    smaller frontier expands one whole level at a time (frontier lists
+    ping-pong instead of reallocating per level); the first contact
+    edge gives da + db, which is exact: a contact cell of the other
+    side cannot be older than its current frontier, because expanding
+    it would have repainted (or contacted) the cell we expand from.
+
+    If both frontiers stay tiny (< 16) while da + db passes the
+    Manhattan distance, the maze is corridor-like and the cheaper
+    single-direction loop takes over from the side that progressed
+    further (its marks become walls, the other side's become open).
+    """
+    length = b - a
+    grid = bytearray(b"\x01" * (W * (R + 2)))
+    grid[W:W + length] = memoryview(data)[a:b]
+    grid = grid.translate(_OPEN0)
+    s = spos + W
+    e = epos + W
+    grid[s] = 2
+    grid[e] = 3
+    fa = [s]
+    fb = [e]
+    na = []
+    nb_ = []
+    da = db = 0
+    switch_level = manh + 100
+    while fa and fb:
+        if da + db > switch_level and len(fa) < 16 and len(fb) < 16:
+            if da >= db:
+                grid = grid.translate(_SW_A)
+                q = fa
+                d = da
+                target = e
+            else:
+                grid = grid.translate(_SW_B)
+                q = fb
+                d = db
+                target = s
+            q.append(-1)
+            ap = q.append
+            for p in q:
+                if p < 0:
+                    d += 1
+                    if q[-1] >= 0:
+                        ap(-1)
+                    continue
+                nb = p - 1
+                if not grid[nb]:
+                    if nb == target:
+                        return d + 1
+                    grid[nb] = 1
+                    ap(nb)
+                nb = p + 1
+                if not grid[nb]:
+                    if nb == target:
+                        return d + 1
+                    grid[nb] = 1
+                    ap(nb)
+                nb = p - W
+                if not grid[nb]:
+                    if nb == target:
+                        return d + 1
+                    grid[nb] = 1
+                    ap(nb)
+                nb = p + W
+                if not grid[nb]:
+                    if nb == target:
+                        return d + 1
+                    grid[nb] = 1
+                    ap(nb)
+            return -1
+        if len(fa) <= len(fb):
+            da += 1
+            nxt = na
+            del nxt[:]
+            ap = nxt.append
+            for p in fa:
+                q = p - 1
+                v = grid[q]
+                if not v:
+                    grid[q] = 2
+                    ap(q)
+                elif v == 3:
+                    return da + db
+                q = p + 1
+                v = grid[q]
+                if not v:
+                    grid[q] = 2
+                    ap(q)
+                elif v == 3:
+                    return da + db
+                q = p - W
+                v = grid[q]
+                if not v:
+                    grid[q] = 2
+                    ap(q)
+                elif v == 3:
+                    return da + db
+                q = p + W
+                v = grid[q]
+                if not v:
+                    grid[q] = 2
+                    ap(q)
+                elif v == 3:
+                    return da + db
+            na = fa
+            fa = nxt
+        else:
+            db += 1
+            nxt = nb_
+            del nxt[:]
+            ap = nxt.append
+            for p in fb:
+                q = p - 1
+                v = grid[q]
+                if not v:
+                    grid[q] = 3
+                    ap(q)
+                elif v == 2:
+                    return da + db
+                q = p + 1
+                v = grid[q]
+                if not v:
+                    grid[q] = 3
+                    ap(q)
+                elif v == 2:
+                    return da + db
+                q = p - W
+                v = grid[q]
+                if not v:
+                    grid[q] = 3
+                    ap(q)
+                elif v == 2:
+                    return da + db
+                q = p + W
+                v = grid[q]
+                if not v:
+                    grid[q] = 3
+                    ap(q)
+                elif v == 2:
+                    return da + db
+            nb_ = fb
+            fb = nxt
     return -1
 
 
-def flat_bfs(block):
-    """Layer-by-layer BFS over a flat bytearray.
-
-    Walls and newlines are pre-marked visited (translate, in C) and a
-    padding row of walls is added above and below, so the inner loop
-    needs no bounds checks: left/right of a row edge lands on the
-    newline mark, up/down off the grid lands on padding.  The exit is
-    tested once per layer instead of on every neighbour.
-    """
-    n = len(block)
-    nl = block.find(10)
-    w = nl + 1 if nl >= 0 else n + 1
-    s = block.find(83) + w
-    e = block.find(69) + w
-    vis = bytearray(b"\x01" * w + block.translate(_WALL) + b"\x01" * (w + 1))
-    vis[s] = 1
-    frontier = [s]
-    nxt = []
-    dist = 0
-    while frontier:
-        dist += 1
-        append = nxt.append
-        for c in frontier:
-            nb = c - 1
-            if not vis[nb]:
-                vis[nb] = 1
-                append(nb)
-            nb = c + 1
-            if not vis[nb]:
-                vis[nb] = 1
-                append(nb)
-            nb = c - w
-            if not vis[nb]:
-                vis[nb] = 1
-                append(nb)
-            nb = c + w
-            if not vis[nb]:
-                vis[nb] = 1
-                append(nb)
-        if vis[e]:
-            return dist
-        frontier, nxt = nxt, frontier
-        nxt.clear()
-    return -1
-
-
-def astar(block, budget):
-    """A* with Manhattan heuristic, exact, with an expansion budget.
-
-    Every step changes f = g + h by 0 (toward the exit) or +2 (away),
-    so two LIFO stacks replace a heap: pushes go to the current stack
-    or the next one, and LIFO order prefers deeper cells, which makes
-    the search run almost straight at the exit in open grids.
-    A stack item packs cell, h, column and row into one int; pushing a
-    neighbour is a single integer addition of a precomputed delta.
-    Returns (answer, f) where answer is None if the budget ran out
-    (the maze may still be solvable; caller falls back), else the
-    exact distance or -1.
-    """
-    n = len(block)
-    nl = block.find(10)
-    w = nl + 1 if nl >= 0 else n + 1
-    s = block.find(83)
-    e = block.find(69)
-    grid = bytearray(b"\x01" * w + block.translate(_WALL) + b"\x01" * (w + 1))
-    sr, sc = divmod(s, w)
-    er, ec = divmod(e, w)
-    s += w
-    e += w
-    gscore = [-1] * len(grid)
-    gscore[s] = 0
-    h0 = abs(sr - er) + abs(sc - ec)
-    cur = [(s << 34) | (h0 << 22) | (sc << 11) | (sr + 1)]
-    nxt = []
-    f = h0
-    erp = er + 1
-    # Deltas for the packed item: cell +-1 / +-w, column/row +-1, h +-1.
-    r_near = (1 << 34) + (1 << 11) - (1 << 22)
-    r_far = (1 << 34) + (1 << 11) + (1 << 22)
-    l_near = -(1 << 34) - (1 << 11) - (1 << 22)
-    l_far = -(1 << 34) - (1 << 11) + (1 << 22)
-    d_near = (w << 34) - (1 << 22) + 1
-    d_far = (w << 34) + (1 << 22) + 1
-    u_near = -(w << 34) - (1 << 22) - 1
-    u_far = -(w << 34) + (1 << 22) - 1
-    expansions = 0
-    while cur or nxt:
-        if not cur:
-            cur, nxt = nxt, cur
-            f += 2
-            continue
-        item = cur.pop()
-        c = item >> 34
-        if grid[c] == 2:
-            continue
-        g = f - ((item >> 22) & 4095)
-        if gscore[c] != g:
-            continue
-        if c == e:
-            return g, f
-        grid[c] = 2
-        expansions += 1
-        if expansions > budget:
-            return None, f
-        col = (item >> 11) & 2047
-        row = item & 2047
-        g2 = g + 1
-        nb = c - 1
-        if not grid[nb] and (gscore[nb] < 0 or g2 < gscore[nb]):
-            gscore[nb] = g2
-            (cur if col > ec else nxt).append(item + (l_near if col > ec else l_far))
-        nb = c + 1
-        if not grid[nb] and (gscore[nb] < 0 or g2 < gscore[nb]):
-            gscore[nb] = g2
-            (cur if col < ec else nxt).append(item + (r_near if col < ec else r_far))
-        nb = c - w
-        if not grid[nb] and (gscore[nb] < 0 or g2 < gscore[nb]):
-            gscore[nb] = g2
-            (cur if row > erp else nxt).append(item + (u_near if row > erp else u_far))
-        nb = c + w
-        if not grid[nb] and (gscore[nb] < 0 or g2 < gscore[nb]):
-            gscore[nb] = g2
-            (cur if row < erp else nxt).append(item + (d_near if row < erp else d_far))
-    return -1, f
-
-
-def solve(block):
-    """Dispatch by shape, using thresholds measured on generated mazes
-    (open, random walls, perfect/serpentine corridors, rooms, comb,
-    barrier, cave) plus the public examples:
-
-    - trivial geometry (adjacent, clear straight line, no walls) is
-      answered directly;
-    - wall-heavy mazes (>42% walls: perfect mazes, serpentines) have
-      long answers and tiny frontiers, so flat BFS wins by far;
-    - small mazes go to bitset BFS (or flat BFS if wall-heavy);
-    - everything else tries A* first, which expands only a few times
-      the Manhattan distance in open-ish grids, but is capped at
-      26x Manhattan expansions (max 30000) because a forced detour or
-      an unreachable exit makes it explore the whole component at a
-      higher per-cell cost than BFS.  On abort, flat BFS (bounded by
-      the open-cell count) finishes the job, except that nearly
-      wall-free mazes first get a layer-capped bitset BFS, whose
-      dilation is cheapest exactly when walls are scarce.
-    """
-    n = len(block)
-    nl = block.find(10)
-    w = nl + 1 if nl >= 0 else n + 1
-    cols = w - 1
-    rows = (n + 1) // w
-    s = block.find(83)
-    e = block.find(69)
-    sr, sc = divmod(s, w)
-    er, ec = divmod(e, w)
+def _solve(data, a, b):
+    """Answer for the maze occupying data[a:b] (no trailing newline)."""
+    length = b - a
+    nl = data.find(10, a, b)
+    C = nl - a if nl >= 0 else length
+    W = C + 1
+    R = (length + 1) // W
+    spos = data.find(83, a, b) - a
+    epos = data.find(69, a, b) - a
+    sr, sc = divmod(spos, W)
+    er, ec = divmod(epos, W)
     manh = abs(sr - er) + abs(sc - ec)
     if manh == 1:
         return 1
     if sr == er:
-        lo, hi = (s, e) if s < e else (e, s)
-        if block[lo:hi].count(35) == 0:
+        lo, hi = (sc, ec) if sc < ec else (ec, sc)
+        if 35 not in data[a + sr * W + lo:a + sr * W + hi + 1]:
             return manh
+        if R == 1:
+            return -1
     elif sc == ec:
-        lo, hi = (s, e) if s < e else (e, s)
-        if block[lo:hi:w].count(35) == 0:
+        lo, hi = (sr, er) if sr < er else (er, sr)
+        if 35 not in data[a + lo * W + sc:a + hi * W + sc + 1:W]:
             return manh
-    if manh == 2:
-        # A common open neighbour settles it without any search setup.
-        if sr == er:
-            cand = ((s + e) // 2,)
-        elif sc == ec:
-            cand = ((s + e) // 2,)
-        else:
-            cand = (sr * w + ec, er * w + sc)
-        for idx in cand:
-            if block[idx] != 35:
-                return 2
-    walls = block.count(35)
-    if walls == 0:
-        return manh
-    cells = rows * cols
-    if cells <= 2500:
-        return flat_bfs(block) if walls * 100 > 42 * cells else bitset_bfs(block)
-    if walls * 100 > 42 * cells:
-        return flat_bfs(block)
-    budget = manh * 26
-    if budget < 3000:
-        budget = 3000
-    elif budget > 30000:
-        budget = 30000
-    answer, _f = astar(block, budget)
-    if answer is not None:
-        return answer
-    if walls * 50 < cells:
-        answer = bitset_bfs(block, manh * 4 + 1000)
-        if answer is not None:
-            return answer
-    return flat_bfs(block)
+        if C == 1:
+            return -1
+    cells = R * C
+    if cells >= 1024 and manh > 16:
+        seg_est, walls, sampled = _shape_estimate(data, a, R, C, W)
+        if walls * 100 < sampled * 38:
+            # Low wall share: monotone first.  The segment graph was
+            # previously tried first when runs looked long, but on
+            # sparse-random walls (runs ~8 cells, seg_est*60 just
+            # under cells) its Dijkstra cost ~20 ms where monotone
+            # costs ~1 ms, and importing re for it costs ~5 ms more.
+            # Segment remains the fallback for wall barriers that
+            # defeat monotone, where it is still far cheaper than BFS.
+            ans = _monotone(data, a, W, sr, sc, er, ec)
+            if ans is not None:
+                return ans
+            if seg_est * 25 < cells and seg_est < 30000:
+                ans = _segment(data, a, b, R, C, W, sr, sc, er, ec,
+                               max(45000, seg_est * 3))
+                if ans is not None:
+                    return ans
+        elif seg_est * 60 < cells and seg_est < 20000:
+            ans = _segment(data, a, b, R, C, W, sr, sc, er, ec,
+                           max(30000, seg_est * 3))
+            if ans is not None:
+                return ans
+        elif seg_est * 25 < cells and seg_est < 30000:
+            ans = _segment(data, a, b, R, C, W, sr, sc, er, ec,
+                           max(45000, seg_est * 3))
+            if ans is not None:
+                return ans
+    return _bidir(data, a, b, R, C, W, spos, epos, manh)
 
 
 def main():
-    os.makedirs("/output", exist_ok=True)
-    for name in sorted(os.listdir("/input")):
-        with open("/input/" + name, "rb") as fh:
-            data = fh.read()
-        if b"\r" in data:
-            data = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
-        answers = [
-            str(solve(block.strip(b"\n")))
-            for block in data.split(b"\n\n")
-            if block.strip(b"\n")
-        ]
-        stem = name.rsplit(".", 1)[0] if "." in name else name
-        with open("/output/" + stem + ".out", "wb") as fh:
-            fh.write(("\n".join(answers) + "\n").encode())
-    os._exit(0)
+    in_dir = os.environ.get("MAKEFUN_INPUT_DIR") or "/input"
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    name = None
+    for entry in os.listdir(in_dir):
+        if entry.endswith(".in"):
+            name = entry
+            break
+        if name is None:
+            name = entry
+    with open(os.path.join(in_dir, name), "rb") as fh:
+        data = fh.read()
+    answers = []
+    a = 0
+    end = len(data)
+    while a < end:
+        sep = data.find(b"\n\n", a)
+        if sep < 0:
+            b = end - 1 if data[end - 1] == 10 else end
+            answers.append(_solve(data, a, b))
+            break
+        answers.append(_solve(data, a, sep))
+        a = sep + 2
+    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
+    try:
+        fh = open(os.path.join(out_dir, out_name), "wb")
+    except FileNotFoundError:
+        os.makedirs(out_dir, exist_ok=True)
+        fh = open(os.path.join(out_dir, out_name), "wb")
+    with fh:
+        fh.write(("\n".join(map(str, answers)) + "\n").encode())
 
 
-main()
+if __name__ == "__main__":
+    main()
