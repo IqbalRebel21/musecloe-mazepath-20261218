@@ -25,11 +25,19 @@ shape:
 - **Segment-graph Dijkstra** for very long open runs at higher wall
   share (serpentines), and as fallback when a wall line, staircase
   or diagonal defeats the monotone test: a node is a maximal open
-  run in one row, a state is an entry into a segment at a column,
-  crossings to overlapping segments are clamped into the overlap,
-  and dominated entries are pruned.
-- **Bidirectional level BFS** otherwise (perfect/looped mazes, dense
-  or twisting random walls, enclosed exits): a padded mutable byte
+  run in one row (extracted with C-level `bytes.find` scans over a
+  translated copy, so the `re` module is never imported), a state
+  is an entry into a segment at a column, crossings to overlapping
+  segments are clamped into the overlap, and dominated entries are
+  pruned.
+- **Room-graph BFS** for room-lattice mazes (perfect and looped
+  mazes: every room cell open, every intersection cell a wall,
+  verified row by row before dispatch): a level BFS over rooms
+  only, about half the open cells, room-to-room moves through a
+  passage costing 2, with `S`/`E` in a passage contributing its
+  neighbouring rooms at distance 1.
+- **Bidirectional level BFS** otherwise (dense or twisting random
+  walls, room grids, enclosed exits): a padded mutable byte
   grid (open = 0, wall = 1, marks 2/3) with in-place repainting and
   ping-pong frontier lists, the smaller frontier expanding one level
   at a time, switching to a plain single-direction BFS when both

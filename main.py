@@ -11,6 +11,9 @@ Dispatch per maze, chosen by cheap shape probes:
     -> segment-graph Dijkstra, where a node is a maximal open run in
     one row and an entry state is (segment, entry column) with Pareto
     pruning of dominated entries;
+  * room-lattice mazes (perfect / looped: every room cell open,
+    every intersection cell a wall) -> level BFS on the room graph,
+    about half the open cells, room-to-room moves costing 2;
   * otherwise -> bidirectional level BFS on a padded mutable byte grid
     (visited cells are repainted in place), switching to a plain
     single-direction BFS when the frontier stays tiny beyond the
@@ -38,7 +41,13 @@ _t = bytearray(range(256))
 _t[3] = 1
 _t[2] = 0
 _SW_B = bytes(_t)
-_RUN = None
+# segment extraction table: open cells -> '.', walls and newlines -> '\n'
+# (one terminator byte), so runs are found with two C-level finds and
+# the re module (about 5 ms to import) is never needed.
+_t = bytearray(range(256))
+_t[83] = _t[69] = 46
+_t[35] = 10
+_DOT = bytes(_t)
 
 
 def _monotone(data, a, W, sr, sc, er, ec):
@@ -98,24 +107,22 @@ def _monotone(data, a, W, sr, sc, er, ec):
             # Doubling closure, but stop as soon as a step adds
             # nothing: dense reach fills its runs in 1-2 steps, so
             # the full log(width) ladder is rarely needed.
-            if dc == 1:
-                while step < width:
+            while step < width:
+                if dc == 1:
                     y = x | ((x >> step) & m)
                     if y == x:
                         break
                     x = y
                     if step * 2 < width:
                         m &= m >> step
-                    step *= 2
-            else:
-                while step < width:
+                else:
                     y = x | ((x << step) & m)
                     if y == x:
                         break
                     x = y
                     if step * 2 < width:
                         m &= m << step
-                    step *= 2
+                step *= 2
         reach = x
         if r == er:
             if reach & end_bit:
@@ -166,20 +173,28 @@ def _segment(data, a, b, R, C, W, sr, sc, er, ec, cap):
     d + |x - x'| <= d'; dominated entries are pruned, the rest are
     settled in Dijkstra order.
     """
-    global _RUN
     import heapq
-    if _RUN is None:
-        import re
-        _RUN = re.compile(rb"[.SE]+")
-    block = data[a:b]
+    block = data[a:b].translate(_DOT)
     rows_seg = [[] for _ in range(R)]
     seg_l = []
     seg_r = []
     s_seg = e_seg = -1
-    for m in _RUN.finditer(block):
-        st = m.start()
-        r, c = divmod(st, W)
-        rr = c + (m.end() - st) - 1
+    pos = 0
+    r = 0
+    row_start = 0
+    find = block.find
+    while True:
+        st = find(46, pos)
+        if st < 0:
+            break
+        while st >= row_start + W:
+            row_start += W
+            r += 1
+        en = find(10, st)
+        if en < 0:
+            en = len(block)
+        c = st - row_start
+        rr = c + (en - st) - 1
         sid = len(seg_l)
         if sid > cap:
             return None
@@ -190,6 +205,7 @@ def _segment(data, a, b, R, C, W, sr, sc, er, ec, cap):
             s_seg = sid
         if r == er and c <= ec <= rr:
             e_seg = sid
+        pos = en
     if s_seg == e_seg:
         return abs(ec - sc)
     n = len(seg_l)
@@ -397,6 +413,106 @@ def _bidir(data, a, b, R, C, W, spos, epos, manh):
     return -1
 
 
+def _lattice_offset(data, a, R, C, W):
+    """(room row parity, room column parity) if the maze is a room
+    lattice (every room cell open, every intersection cell a wall),
+    else None.  Perfect and looped mazes have this shape; the check
+    fails on the first sampled row of almost every other shape."""
+    for or_, oc in ((1, 1), (0, 0), (1, 0), (0, 1)):
+        ok = True
+        for r in range(or_, R, 2):
+            if 35 in data[a + r * W + oc:a + r * W + C:2]:
+                ok = False
+                break
+        if not ok:
+            continue
+        for r in range(1 - or_, R, 2):
+            row = data[a + r * W + (1 - oc):a + r * W + C:2]
+            if row.count(35) != len(row):
+                ok = False
+                break
+        if ok:
+            return or_, oc
+    return None
+
+
+def _room_bfs(data, a, b, R, C, W, spos, epos, sr, sc, er, ec, manh,
+              or_, oc):
+    """Shortest path on the room graph of a room-lattice maze.
+
+    Rooms are the cells with row parity or_ and column parity oc;
+    a passage cell between two rooms is the only way between them,
+    so room-to-room moves cost 2 and a single level BFS over rooms
+    (about half the open cells) replaces the cell BFS.  S or E in a
+    passage contributes its neighbouring rooms at distance 1.
+    """
+    length = b - a
+    grid = bytearray(b"\x01" * (W * (R + 2)))
+    grid[W:W + length] = memoryview(data)[a:b]
+    grid = grid.translate(_OPEN0)
+    s = spos + W
+    e = epos + W
+
+    def rooms_of(r, c, pos):
+        if r % 2 == or_ and c % 2 == oc:
+            return (pos,), 0
+        if r % 2 == or_:
+            out = []
+            if c > 0:
+                out.append(pos - 1)
+            if c < C - 1:
+                out.append(pos + 1)
+            return out, 1
+        out = []
+        if r > 0:
+            out.append(pos - W)
+        if r < R - 1:
+            out.append(pos + W)
+        return out, 1
+
+    starts, d = rooms_of(sr, sc, s)
+    targets, td = rooms_of(er, ec, e)
+    target_set = set(targets)
+    frontier = []
+    for p in starts:
+        if not grid[p]:
+            grid[p] = 1
+            frontier.append(p)
+    nxt = []
+    W2 = 2 * W
+    while frontier:
+        if d + td >= manh:
+            for p in frontier:
+                if p in target_set:
+                    return d + td
+        del nxt[:]
+        ap = nxt.append
+        for p in frontier:
+            if not grid[p - 1]:
+                q = p - 2
+                if not grid[q]:
+                    grid[q] = 1
+                    ap(q)
+            if not grid[p + 1]:
+                q = p + 2
+                if not grid[q]:
+                    grid[q] = 1
+                    ap(q)
+            if not grid[p - W]:
+                q = p - W2
+                if not grid[q]:
+                    grid[q] = 1
+                    ap(q)
+            if not grid[p + W]:
+                q = p + W2
+                if not grid[q]:
+                    grid[q] = 1
+                    ap(q)
+        frontier, nxt = nxt, frontier
+        d += 2
+    return -1
+
+
 def _solve(data, a, b):
     """Answer for the maze occupying data[a:b] (no trailing newline)."""
     length = b - a
@@ -431,9 +547,9 @@ def _solve(data, a, b):
             # previously tried first when runs looked long, but on
             # sparse-random walls (runs ~8 cells, seg_est*60 just
             # under cells) its Dijkstra cost ~20 ms where monotone
-            # costs ~1 ms, and importing re for it costs ~5 ms more.
-            # Segment remains the fallback for wall barriers that
-            # defeat monotone, where it is still far cheaper than BFS.
+            # costs ~1 ms.  Segment remains the fallback for wall
+            # barriers that defeat monotone, where it is still far
+            # cheaper than BFS.
             ans = _monotone(data, a, W, sr, sc, er, ec)
             if ans is not None:
                 return ans
@@ -452,6 +568,16 @@ def _solve(data, a, b):
                            max(45000, seg_est * 3))
             if ans is not None:
                 return ans
+        if cells >= 4096 and sampled * 27 <= walls * 100 <= sampled * 54:
+            # Perfect / looped mazes: room-graph BFS over about half
+            # the open cells.  The lattice check fails within a row
+            # or two on random walls and room grids, so trying it
+            # before the cell BFS is nearly free there.
+            offset = _lattice_offset(data, a, R, C, W)
+            if offset is not None:
+                return _room_bfs(data, a, b, R, C, W, spos, epos,
+                                 sr, sc, er, ec, manh,
+                                 offset[0], offset[1])
     return _bidir(data, a, b, R, C, W, spos, epos, manh)
 
 
